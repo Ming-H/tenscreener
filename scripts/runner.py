@@ -91,7 +91,7 @@ def classify_phase(m, ana, gate, pos_th=0.90, dd_lo=0.15, dd_hi=0.40,
     """m=series_metrics(kline), ana=analyze_quarterly, gate=verdict str,
     forecast=emoney.forecast_signal 结果(可选,预告中枢倒推单季)。
     基本面:数据不足 → 退潮/利润未兑现;预告过线时:
-      报告期已有≥1线过 → 示例标的式"营收实绩+利润预告"凑两线(静水预告倒推法);
+      报告期已有≥1线过 → 预告凑线式"营收实绩+利润预告"(静水预告倒推法);
       报告期0线过 → "预告爆发"(跟踪级:利润爆发但营收未验证,5不买#2字面不买,观察)。
     在线(≥2线)再看价格:创新高→主升/待确认;回撤15-40%→击球区;>40%→深调考验。"""
     pos = (m or {}).get("pos_1y")
@@ -217,7 +217,7 @@ def scan(min_gain_1y=60, pass_line=40.0, max_mv=2000, top_kline=30, top=15,
         survivors.sort(key=lambda r: -(r.get("g1y") or 0))
     picked = survivors[:top_kline]
 
-    # Step3: 三线序列 + 业绩预告(东财免额度,静水示例标的式"营收实绩+利润预告")
+    # Step3: 三线序列 + 业绩预告(东财免额度,静水预告倒推式"营收实绩+利润预告")
     import emoney
     qs_map = {}
     if not use_em:
@@ -287,7 +287,7 @@ def backtest(code, name, kline_rows, yoy_table, gates, beg, end,
              periods=None, predicts=None):
     """逐月回放阶段。yoy_table: {qlabel: (rev, parent, deduct)}(已验证同比);
     gates: kline.index_gate_series 输出;periods: f10_periods(NOTICE_DATE 精确披露对齐);
-    predicts: emoney.predicts(业绩预告中枢倒推,静水示例标的式)。
+    predicts: emoney.predicts(业绩预告中枢倒推,静水预告倒推法)。
     披露滞后对齐:优先用 NOTICE_DATE(某股年报2月出,保守日历会晚看一季);
     无 periods 时回退保守日历(1-4月看上年Q3)。防未来数据泄露。"""
     from quarters import _label_sortkey

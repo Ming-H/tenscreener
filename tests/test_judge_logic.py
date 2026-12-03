@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """test_judge_logic.py — judge 纯逻辑单测(无网络)。
 
-锚点: 2026-11-05 XX公司(688498) 首跑的真实行为(年报目录页先命中致 MD&A 只切到
+锚点: 2026-11-05 某CXO标的真实首跑行为(年报目录页先命中致 MD&A 只切到
 121字 → _slice 增加"过短跳下一个命中"; cninfo cli downloaded 字段非路径 → 目录差集)。
 运行: python3 tests/test_judge_logic.py
 """
@@ -119,7 +119,7 @@ class TestStage1Gate(unittest.TestCase):
         self.assertIn("全>40%", reason)
 
     def test_reject_line_under_40(self):
-        qs = self.mk_qs(rev=38.0, np_=136.7, ded=49.9)      # XX公司26Q3型: 营收贴线
+        qs = self.mk_qs(rev=38.0, np_=136.7, ded=49.9)      # 某CXO龙头26Q3型: 营收贴线
         singles = {"2026Q3": (150e8, 25e8, 22e8)}
         ok, reason, latest, kind = judge.gate_verdict(qs, singles)
         self.assertFalse(ok); self.assertEqual(kind, "reject")
@@ -152,7 +152,7 @@ class TestStage1Gate(unittest.TestCase):
 
 class TestStage1ForecastChannel(unittest.TestCase):
     """预告爆发通道(2026-11-07 补全): 预告中枢倒推爆发且预告期晚于已披露期 → 豁免一切 reject。
-    实证锚点: 源杰(利润未兑现靠预告亮灯)/寒武纪(当季亏损+预告扭亏)/示例标的(Q1实绩+H1预告凑两线)。"""
+    实证锚点: 源杰(利润未兑现靠预告亮灯)/寒武纪(当季亏损+预告扭亏)/重组预告型(Q1实绩+H1预告凑两线)。"""
 
     FC = {"period": "2026Q4", "pass": True, "basis": "单季同比+538%", "single_yi": 2.5}
 
@@ -166,7 +166,7 @@ class TestStage1ForecastChannel(unittest.TestCase):
         self.assertIn("预告爆发通道", reason)
 
     def test_under40_exempted_by_forecast(self):
-        """三线未全过40但 H1 预告倒推单季爆发(示例标的/源杰型) → 预告通道过闸。"""
+        """三线未全过40但 H1 预告倒推单季爆发(重组预告型) → 预告通道过闸。"""
         qs = {"latest_period": "2026Q3", "rev_yoy": {"2026Q3": 55.0},
               "parent_yoy": {"2026Q3": 30.0}, "deduct_yoy": {"2026Q3": 35.0}}
         singles = {"2026Q3": (150e8, 20e8, 18e8)}

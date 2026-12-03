@@ -90,7 +90,7 @@ class TestZhongjiReplay(unittest.TestCase):
 
     def test_first_light_early_with_big_upside(self):
         lit = [t for t in self.tl if t["phase"] in LIT]
-        # 2024-02:2023年报预告(1月预增)+2023Q3实绩 → 示例标的式两线,较无预告版再提前3个月
+        # 2024-02:2023年报预告(1月预增)+2023Q3实绩 → 预告凑线型两线,较无预告版再提前3个月
         self.assertEqual(lit[0]["month"], "2024-02")
         self.assertLessEqual(lit[0]["run_multiple"], 5.5)          # 5.23x(预告级提前)
         entry = float(next(r[2] for r in self.rows if r[0] == lit[0]["asof"]))

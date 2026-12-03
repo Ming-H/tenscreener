@@ -251,8 +251,8 @@ def _sec_rows(report, code, sort="REPORT_DATE", extra_filter=None):
 
 
 def _web_rows(report, code, sort="END_DATE"):
-    """datacenter-web 根域取数(2026-11-08): securities 子域对重组股(示例标的型)的
-    FREEHOLDERS 覆盖不全返回空, web 根域同表多期齐全(实测示例标的4期)。失败返回 []。"""
+    """datacenter-web 根域取数(2026-11-08): securities 子域对重组型股票的
+    FREEHOLDERS 覆盖不全返回空, web 根域同表多期齐全(实测重组型标的4期)。失败返回 []。"""
     p = {"reportName": report, "columns": "ALL", "pageSize": 40, "pageNumber": 1,
          "sortColumns": sort, "sortTypes": -1,
          "filter": '(SECUCODE="%s")' % _secu(code)}
@@ -338,7 +338,7 @@ GATE_MIN_NP = 5e7    # 扭亏通道当季归母下限(0.5亿)
 def _forecast_gate_ok(forecast, latest):
     """预告爆发通道:预告中枢倒推 pass 且预告报告期晚于最新已披露期。
     出处:静水财报分析框架§一.1"预告类取中枢测算,倒推最新单季环比/同比"
-    (示例标的/源杰/寒武纪型 —— v4.1 硬闸曾把这类"最早捕获目标"秒否, 2026-11-07 补全)。"""
+    (源杰/寒武纪等重组型 —— v4.1 硬闸曾把这类"最早捕获目标"秒否, 2026-11-07 补全)。"""
     return bool(forecast and forecast.get("pass") and forecast.get("period")
                 and (not latest or forecast["period"] > latest))
 
@@ -424,7 +424,7 @@ def quick_reject_md(name, code, qs, singles, reason):
     L += ["", "*依据: 静水核心因子#1「财报营收、利润增速≥40%」· 5不买#2「主营增速低于40%的不买」。*",
           "*如需绕闸深读(边缘案例人工指定): `judge --code %s --force-full`*" % code,
           "*蜕变型提示(v5): 若该标的近期有重大资产重组/主业变更且新业务尚未并表, "
-          "上表三线是【旧业务】的 —— 属本闸门已知盲区(示例标的 2024 型), 用 `--force-full` 深读*"]
+          "上表三线是【旧业务】的 —— 属本闸门已知盲区(旧壳重组型), 用 `--force-full` 深读*"]
     return "\n".join(L)
 
 
@@ -524,7 +524,7 @@ def cashflow_leads(code, n=4):
 
 
 def emweb_holders(code):
-    """emweb F10 股东研究(2026-11-08 换源): RPT_F10_EH_FREEHOLDERS 对重组股(示例标的型)
+    """emweb F10 股东研究(2026-11-08 换源): RPT_F10_EH_FREEHOLDERS 对重组型股票
     覆盖不全, emweb ShareholderResearch 全覆盖——十大流通股东(sdltgd)+股东户数(gdrs)。
     -> (sdltgd_rows, gdrs_rows); 失败返回 ([], [])。"""
     pre = ("SH" if str(code)[0] in "69" else ("BJ" if str(code)[0] in "48" else "SZ"))
@@ -748,7 +748,7 @@ _CHAPTER_MARKS = {
 def _slice(text, mark, cap, min_len=400):
     """切章节。年报目录页也有章节标题(后跟 .... 页码) —— 命中切片过短时跳过找下一个
     匹配位; 全部命中都短(如天然短小的股东章节)时回退【最长】命中而非第一个
-    (实测: XX公司年报 MD&A 首命中只有121字目录条目; 股东章节正文仅40字仍须取正文)。"""
+    (实测: 某CXO年报 MD&A 首命中只有121字目录条目; 股东章节正文仅40字仍须取正文)。"""
     best = ""
     for m in mark.finditer(text):
         nxt = _SEC_RE.search(text, m.end())
@@ -770,7 +770,7 @@ def _split_chapters(txt, thick):
     risk = _slice(txt, _CHAPTER_MARKS["risk"], 4000)
     nonrec = _slice(txt, _CHAPTER_MARKS["nonrec"], 2500)
     holder = _slice(txt, _CHAPTER_MARKS["holder"], 2500)
-    # 募投: 全文定位(XX公司等公司放"重要事项"节而非 MD&A 内)
+    # 募投: 全文定位(部分公司放"重要事项"节而非 MD&A 内)
     m2 = re.search(r"募集资金使用情况|募集资金投向|募集资金的具体使用", txt)
     mipu = txt[m2.start():m2.start() + 5000] if m2 else ""
     return {"管理层讨论": mda or "(未定位)", "募投情况": mipu or "(未定位)",
