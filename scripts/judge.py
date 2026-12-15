@@ -1619,7 +1619,7 @@ def render_report(pack, verdict, errs):
     n7 = sum(1 for x in c7 if str(x.get("verdict")) == "是")
     n5 = sum(1 for x in (verdict.get("jingshui_5no") or []) if str(x.get("verdict")) not in ("未判定", "否", ""))
     cs = verdict.get("canslim") or {}
-    cs_yes = sum(1 for k in CS_KEYS if str(cs.get(k)) in ("是", "过", "强", "符合"))
+    cs_yes = sum(1 for k in CS_KEYS if str(cs.get(k) or "").startswith(("是", "过", "强", "符合")))
     v5 = verdict.get("v5_three_layer") or {}
     sheets = verdict.get("three_sheets") or {}
     L += ["### 四框架综合矩阵", "",
