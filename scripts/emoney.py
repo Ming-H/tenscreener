@@ -68,23 +68,44 @@ def _get(report_name, code, page_size=100):
             pass
     if _offline:
         raise FixtureMissing(f"emoney fixture 未命中: {report_name} {code}")
-    url = (f"https://datacenter-web.eastmoney.com/api/data/v1/get"
-           f"?reportName={report_name}&columns=ALL&pageSize={page_size}"
-           f"&filter=(SECUCODE%3D%22{secucode(code)}%22)")
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"})
-    d = json.load(urllib.request.urlopen(req, timeout=30))
-    rows = (d.get("result") or {}).get("data") or []
-    with open(cf, "w", encoding="utf-8") as f:
-        json.dump(rows, f, ensure_ascii=False)
+    # 2026-12-15 接口漂移双修: ①pageSize>50 直接"服务器繁忙"(实测100挂/50通) → 单页钳制50+自动翻页
+    # ② REPORT_DATE 降序(无排序时截取哪段不确定) ③ 偶发繁忙轻量重试
+    import time as _t
+    PAGE = 50
+    rows, page = [], 1
+    while len(rows) < page_size:
+        url = (f"https://datacenter-web.eastmoney.com/api/data/v1/get"
+               f"?reportName={report_name}&columns=ALL&pageSize={min(PAGE, page_size - len(rows))}"
+               f"&sortColumns=REPORT_DATE&sortTypes=-1&pageNumber={page}"
+               f"&filter=(SECUCODE%3D%22{secucode(code)}%22)")
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"})
+        chunk = []
+        for _attempt in (1, 2):
+            d = json.load(urllib.request.urlopen(req, timeout=30))
+            chunk = (d.get("result") or {}).get("data") or []
+            if chunk or d.get("success"):
+                break
+            _t.sleep(1.2)
+        if not chunk:
+            break
+        rows += chunk
+        if len(chunk) < PAGE:
+            break
+        page += 1
+    if rows:            # 2026-12-15: 空结果不落缓存(防当日投毒: 一次瞬时空回包被缓存后整天读空)
+        with open(cf, "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False)
     _counter["api"] += 1
     return rows
 
 
 # ─── F10 主要指标(累计三线 + 披露日) ────────────────────────
 
-def f10_periods(code):
-    """→ {"periods": {qlabel: {"cum": (营收,归母,扣非 累计), "notice": "YYYY-MM-DD"}}}"""
+def f10_periods(code, asof=None):
+    """→ {"periods": {qlabel: {"cum": (营收,归母,扣非 累计), "notice": "YYYY-MM-DD"}}}
+    asof(YYYY-MM-DD)给定时做时点隔离: 只保留 NOTICE_DATE ≤ asof 的报告期——
+    披露晚于 asof 的季度对当时不可见(2026-12-15 --as-of 时点判定)。"""
     rows = _get("RPT_F10_FINANCE_MAINFINADATA", code)
     out = {}
     for r in rows:
@@ -95,10 +116,13 @@ def f10_periods(code):
         q = Q_BY_MONTH.get(m)
         if not q:
             continue
+        notice = (r.get("NOTICE_DATE") or "")[:10] or None
+        if asof and (not notice or notice > asof):
+            continue
         out[f"{y}Q{q}"] = {
             "cum": (r.get("TOTALOPERATEREVE"), r.get("PARENTNETPROFIT"),
                     r.get("KCFJCXSYJLR")),
-            "notice": (r.get("NOTICE_DATE") or "")[:10] or None,
+            "notice": notice,
         }
     return out
 
@@ -141,11 +165,12 @@ def yoy_from_periods(periods):
     return table
 
 
-def three_line_qs(code):
+def three_line_qs(code, asof=None):
     """F10 累计 → 单季同比 → quarters.analyze_quarterly 的 qs 结构。
     -> (qs, singles, periods)。全免费源, watch/track/judge/runner(东财) 共用入口
-    (2026-11-07 从 judge.py 移入: 生命周期监测免问财化)。"""
-    periods = f10_periods(code)
+    (2026-11-07 从 judge.py 移入: 生命周期监测免问财化)。
+    asof 透传 f10_periods 做时点隔离。"""
+    periods = f10_periods(code, asof=asof)
     yoy = yoy_from_periods(periods)
     singles = cum_singles(periods)
     qs = {"rev_yoy": {}, "parent_yoy": {}, "deduct_yoy": {}, "periods": sorted(yoy), "latest_period": None}

@@ -236,14 +236,19 @@ def _sec_rows(report, code, sort="REPORT_DATE", extra_filter=None):
         p["filter"] = extra_filter
     u = SEC_HOST + "?" + urllib.parse.urlencode(p)
     try:
-        d = _http_json(u)
-        time.sleep(0.12)
-        rows = (d.get("result") or {}).get("data") or []
-        try:
-            os.makedirs(cache_dir, exist_ok=True)
-            json.dump(rows, open(cf, "w", encoding="utf-8"), ensure_ascii=False)
-        except OSError:
-            pass
+        rows = []
+        for _attempt in (1, 2):                    # 2026-12-15: 偶发"服务器繁忙"轻量重试
+            d = _http_json(u)
+            time.sleep(0.12)
+            rows = (d.get("result") or {}).get("data") or []
+            if rows or d.get("success"):
+                break
+        if rows:                                   # 空结果不落缓存(防当日投毒, 同 emoney._get)
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                json.dump(rows, open(cf, "w", encoding="utf-8"), ensure_ascii=False)
+            except OSError:
+                pass
         return rows
     except Exception as e:
         degrade("_sec_rows", "%s %s" % (report, str(e)[:60]))
@@ -280,10 +285,11 @@ def _yi(v):
 
 # ============ ① 报告期定位: 最近4份(两厚两薄) ============
 
-def four_reports(code):
+def four_reports(code, asof=None):
     """-> [(y,q,label,厚/薄)]。厚=半年报/年报(含MD&A/募投/风险), 薄=一季报/三季报。
-    以 F10 实际披露过的报告期为准(未披露的不取)。"""
-    periods = sorted(f10_periods(code), key=lambda s: (s[:4], s[-1]))
+    以 F10 实际披露过的报告期为准(未披露的不取)。
+    asof 给定时仅取披露日 ≤ asof 的报告期(时点判定的"当时已见")。"""
+    periods = sorted(f10_periods(code, asof=asof), key=lambda s: (s[:4], s[-1]))
     latest = periods[-1] if periods else q_label(*latest_report_period())
     take = last_n_quarters((int(latest[:4]), int(latest[-1])), 4)
     out = []
@@ -388,19 +394,19 @@ def gate_verdict(qs, singles, forecast=None):
     return passed, reason, latest, (kind or ("pass" if passed else "reject"))
 
 
-def stage1_gate(code):
+def stage1_gate(code, asof=None):
     """Stage1 取数+闸门(F10免费源, 秒级)。-> (passed, qs, singles, reason, latest, kind)
     不过闸时补查业绩预告(免费)——预告中枢倒推爆发则走预告通道过闸。"""
     code6 = str(code).split(".")[0]
     try:
-        qs, singles, periods = three_line_qs(code6)
+        qs, singles, periods = three_line_qs(code6, asof=asof)
     except Exception as e:
         return False, None, None, "三线取数失败: %s" % str(e)[:80], None, "nodata"
     fc = None
     try:
         pr = predicts(code6)
         if pr:
-            fc = forecast_signal(periods, pr, date.today().isoformat())
+            fc = forecast_signal(periods, pr, asof or date.today().isoformat())
     except Exception:
         fc = None
     passed, reason, latest, kind = gate_verdict(qs, singles, forecast=fc)
@@ -622,12 +628,49 @@ def quote(code):
             return {}
 
 
-def price_metrics(code):
-    """腾讯日K(约4年) → runner 所需 m(series_metrics) + 3年低点倍数 + 年内涨幅。"""
+def _quarter_end(label):
+    """'2025Q2' -> '2025-06-30'(该报告期的期末日)。"""
+    y, q = int(label[:4]), int(label[-1])
+    return {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q].join([label[:4] + "-", ""])
+
+
+def _series_asof(rows, allowed_labels):
+    """时点截断: 序列行按 label ∈ allowed_labels 过滤(bal/inc/cf/qual 等带 label 的输出)。"""
+    keep = set(allowed_labels or [])
+    if not keep:
+        return rows
+    out = []
+    for r in rows or []:
+        lb = r.get("label") if isinstance(r, dict) else None
+        if lb is None or lb in keep:
+            out.append(r)
+    return out
+
+
+def _shares_at(code, asof):
+    """时点总股本(亿股): GBALANCE 取 REPORT_DATE ≤ asof 的最新一期 TOTAL_SHARES。"""
+    try:
+        rows = _sec_rows("RPT_F10_FINANCE_GBALANCE", str(code).split(".")[0])
+        rows = [r for r in rows if (r.get("REPORT_DATE") or "")[:10] <= asof]
+        for r in rows:
+            # GBALANCE 无 TOTAL_SHARES, 用 SHARE_CAPITAL(股本, A股面值1元 → 数值=股数)
+            ts = r.get("SHARE_CAPITAL") or r.get("TOTAL_SHARES")
+            if isinstance(ts, (int, float)) and ts > 0:
+                return round(ts / 1e8, 3)
+    except Exception:
+        pass
+    return None
+
+
+def price_metrics(code, asof=None, singles=None):
+    """腾讯日K(约4年) → runner 所需 m(series_metrics) + 3年低点倍数 + 年内涨幅。
+    asof 给定时: K线只取 ≤ asof(防后视镜), 并用 [asof收盘 × 时点总股本] 还原
+    市值/PE-TTM(实时 quote 不可用时点化, 时点模式下不采信)。"""
     from runner import to_symbol
     sym = to_symbol(str(code).split(".")[0] + (".SH" if str(code)[0] in "69" else ".SZ"))
-    end = date.today().isoformat()
-    beg = "%d-01-01" % (date.today().year - 4)
+    end = asof or date.today().isoformat()
+    ref_year = int(end[:4])
+    beg = "%d-01-01" % (ref_year - 4)
     rows = kline.fetch_qfq(sym, beg, end)
     if not rows:
         degrade("price_metrics", "K线无数据")
@@ -636,18 +679,34 @@ def price_metrics(code):
     closes = [(r[0], float(r[2])) for r in rows]
     if closes:
         last = closes[-1][1]
-        three_y = "%d-01-01" % (date.today().year - 3)
+        three_y = "%d-01-01" % (ref_year - 3)
         lows = [c for d, c in closes if d >= three_y]
-        base = next((c for d, c in closes if d >= "%d-01-01" % date.today().year), None)
+        base = next((c for d, c in closes if d >= "%d-01-01" % ref_year), None)
         m["realized_3y"] = round(last / min(lows), 2) if lows else None
         m["ytd_pct"] = round((last / base - 1) * 100, 1) if base else None
+        if asof:
+            m["asof_close"] = last
+            m["asof_date"] = closes[-1][0]
+            sh = _shares_at(code, asof)
+            if sh:
+                m["mcap_yi_at"] = round(last * sh, 0)
+                ttm_np = None
+                if singles:
+                    labs = sorted(singles)[-4:]
+                    vals = [singles[l][1] for l in labs if singles.get(l) and singles[l][1] is not None]
+                    if len(vals) == 4:
+                        ttm_np = round(sum(vals) / 1e8, 2)          # 元→亿(与 last×sh 的亿口径对齐)
+                if ttm_np and ttm_np > 0:
+                    m["pe_ttm_at"] = round(last * sh / ttm_np, 1)
+                    m["ttm_np_at"] = ttm_np
     return m, closes[-5:]
 
 
-def market_gate_free():
-    """大盘β(免费版, 2026-11-07 移入 monitor.py 供 watch/track 共用)。"""
+def market_gate_free(asof=None):
+    """大盘β(免费版, 2026-11-07 移入 monitor.py 供 watch/track 共用)。
+    asof 透传(时点判定的大盘β还原)。"""
     from monitor import market_gate_free as _mgf
-    return _mgf()
+    return _mgf(asof=asof)
 
 
 # ============ ⑤ 报告正文(两厚两薄 PDF → 章节) ============
@@ -778,7 +837,7 @@ def _split_chapters(txt, thick):
             "股东章节": holder or "(未定位)"}
 
 
-def consensus(code, outdir):
+def consensus(code, outdir, asof=None):
     """券商一致预期+研报情报流(v5 升级, 2026-11-07): 经 cninfo-disclosure 研报模块
     (东财免费源)。除旧统计(研报数/机构数/评级分布)外新增:
       titles         近24篇研报标题流(日期|机构|评级|标题, 原样进素材包方便人工追踪)
@@ -809,6 +868,13 @@ def consensus(code, outdir):
         return {}
     if not rows:
         return {}
+    if asof:                                    # 时点判定: 只留发表日 ≤ asof 的研报
+        def _rdt(r):
+            for k in r:
+                if "日期" in str(k):
+                    return str(r.get(k) or "")[:10]
+            return ""
+        rows = [r for r in rows if _rdt(r) and _rdt(r) <= asof] or rows
     def col(row, *names):
         for n in names:
             for k in row:
@@ -876,10 +942,81 @@ def consensus(code, outdir):
 
 # ============ ⑥ 素材包渲染 ============
 
-def build_pack(code, outdir, with_pdf=True, pdf_dir=None):
-    """全量取数 → pack.json + pack.md。返回 (pack, outdir) 或 (None, errors)。"""
+def three_sheets_check(singles, bal, inc, cf):
+    """三张表交叉核验(确定性, 2026-12-15 用户定版接入 judge):
+    利润表-资产负债表-现金流量表互证——十倍股的利润必须"有现金背书、无资产注水"。
+    bal/inc/cf = balance_leads/income_leads/cashflow_leads 输出(最新在前)。
+    → {"chain": [...], "flags": [...], "verdict": "背书|中性|存疑"}。"""
+    out = {"chain": [], "flags": [], "verdict": "中性"}
+    labs = sorted(singles or {})[-4:]
+    if len(labs) < 4:
+        out["chain"].append("单季序列不足4季, 链条核验降级")
+        return out
+    # 链条①: 增收→增利(近4季单季同比, 取可算侧均值)
+    def _yoy_series(idx):
+        vals = []
+        for l in labs:
+            cur, base = singles.get(l), singles.get("%dQ%d" % (int(l[:4]) - 1, int(l[-1])))
+            if cur and base and cur[idx] and base[idx] and base[idx] > 0 and cur[idx] > 0:
+                vals.append(cur[idx] / base[idx] - 1)
+        return vals
+    rev_y = _yoy_series(0)
+    np_y = _yoy_series(1)
+    if rev_y and np_y:
+        r, n = sum(rev_y) / len(rev_y), sum(np_y) / len(np_y)
+        out["chain"].append("近4季平均: 营收%+.0f%% → 归母%+.0f%%(%s)" % (
+            r * 100, n * 100, "利润增速>收入=经营杠杆" if n > r else "利润增速≤收入=杠杆未现"))
+    # 链条②: 增利→增现金(TTM经营净额 / TTM归母 ≥0.8)
+    try:
+        cf_labs = sorted({c["label"] for c in (cf or [])})
+        if len(cf_labs) >= 5:
+            cmap = {c["label"]: c.get("经营净额") for c in cf}
+            ttm_ocf = (cmap[cf_labs[-1]] or 0) - (cmap[cf_labs[-5]] or 0)   # cf 已是亿
+            ttm_np = sum((singles[l][1] or 0) for l in labs) / 1e8          # singles 是元 → 亿
+            if ttm_np and ttm_np > 0 and ttm_ocf is not None:
+                cov = ttm_ocf / ttm_np
+                out["chain"].append("TTM经营净额%.1f亿 / TTM归母%.1f亿 = %.2f(%s)" % (
+                    ttm_ocf, ttm_np, cov, "现金背书✓" if cov >= 0.8 else "⚠现金覆盖率<0.8"))
+                if cov < 0.8:
+                    out["flags"].append("现金覆盖%.2f<0.8, 利润含金量存疑" % cov)
+        else:
+            out["chain"].append("现金流量序列不足5期, TTM覆盖降级")
+    except Exception:
+        out["chain"].append("现金流交叉计算异常, 降级")
+    # 匹配③: 应收/存货增速 vs 营收增速(时点序列两端对比, 4期)
+    try:
+        bmap = {b["label"]: b for b in (bal or [])}
+        blabs = sorted(bmap)[-4:] if len(bmap) >= 4 else sorted(bmap)
+        if len(blabs) >= 3 and rev_y:
+            r4 = rev_y and sum(rev_y) / len(rev_y)
+            for fld, warn_gap, note in (("应收账款", 0.10, "应收激增"), ("存货", 0.20, "存货激增(结合行业档案判备产/压货)")):
+                a, b = bmap[blabs[0]].get(fld), bmap[blabs[-1]].get(fld)
+                if a and b and a > 0 and r4:
+                    g = b / a - 1
+                    if g > r4 + warn_gap:
+                        out["flags"].append("%s四期%+.0f%% vs 营收%+.0f%%: %s" % (fld, g * 100, r4 * 100, note))
+    except Exception:
+        pass
+    # 杠杆④: 有息负债/商誉 量级(最新期)
+    try:
+        if bal:
+            cur = bal[0]
+            for fld, cap, note in (("有息负债", None, None), ("商誉", None, None)):
+                v = cur.get(fld)
+                if v and v > 0:
+                    out["chain"].append("%s %.1f亿(最新期)" % (fld, v))
+    except Exception:
+        pass
+    out["verdict"] = "存疑" if out["flags"] else ("背书" if any("背书" in c or "✓" in c for c in out["chain"]) else "中性")
+    return out
+
+
+def build_pack(code, outdir, with_pdf=True, pdf_dir=None, asof=None):
+    """全量取数 → pack.json + pack.md。返回 (pack, outdir) 或 (None, errors)。
+    asof(YYYY-MM-DD)给定时全程时点隔离(2026-12-15): 财报序列按披露日截断、
+    K线/大盘β/研报清单截断、估值按时点收盘×时点股本还原——回溯"当时能看见什么"。"""
     os.makedirs(outdir, exist_ok=True)
-    q = quote(code)
+    q = quote(code) if not asof else {}
     code6 = str(code).split(".")[0]
     name = q.get("name")
     if not name:
@@ -887,27 +1024,34 @@ def build_pack(code, outdir, with_pdf=True, pdf_dir=None):
         rows = _sec_rows("RPT_F10_BASIC_ORGINFO", code6, sort=None)
         name = (rows[0] or {}).get("SECURITY_NAME_ABBR") if rows else None
     name = name or code6
-    reports, all_periods = four_reports(code6)
+    reports, all_periods = four_reports(code6, asof=asof)
     thick_labels = [r["label"] for r in reports if r["thick"]]
 
-    qs, singles, periods = three_line_qs(code6)
+    qs, singles, periods = three_line_qs(code6, asof=asof)
     ana = analyze_quarterly(qs) if qs.get("latest_period") else None
     qt, qlabels = qoq_table(singles)
+    allowed = set(qs.get("periods") or [])                    # 时点白名单(按披露日截断)
+    deep = 8 if asof else 0                                   # 时点模式加深取数(最新N期可能在截止日后)
     qual = quality_rows(code6)
-    bal = balance_leads(code6)
+    bal = _series_asof(balance_leads(code6, n=5 + deep), allowed)
+    inc = _series_asof(income_leads(code6, n=4 + deep), allowed)
+    cf = _series_asof(cashflow_leads(code6, n=6 + deep), allowed)    # 6期: TTM经营净额差分需要
     em_sd, em_gd = emweb_holders(code6)                        # emweb: 户数/集中度(名单仅最新一期)
     fh_rows = _web_rows("RPT_F10_EH_FREEHOLDERS", code6)       # web根域: 多期名单(两期diff用)
+    if asof and allowed:
+        cut_end = max(_quarter_end(l) for l in allowed)
+        fh_rows = [r for r in (fh_rows or []) if str(r.get("END_DATE") or "")[:10] <= cut_end] or fh_rows
     if not fh_rows:
         fh_rows = em_sd                                       # 兜底: emweb 最新一期
     hold = holders_shift(code6, freeholder_rows=fh_rows, gdrs_rows=em_gd)
     comp = main_composition(code6, thick_labels)
-    m, recent_closes = price_metrics(code6)
-    gate = market_gate_free()
+    m, recent_closes = price_metrics(code6, asof=asof, singles=singles)
+    gate = market_gate_free(asof=asof)
     fc = None
     try:
         pr = predicts(code6)
         if pr:
-            fc = forecast_signal(periods, pr, date.today().isoformat())
+            fc = forecast_signal(periods, pr, asof or date.today().isoformat())
     except Exception:
         pass
 
@@ -918,9 +1062,9 @@ def build_pack(code, outdir, with_pdf=True, pdf_dir=None):
         stage_pre = classify_phase(m, ana, gate.get("verdict"), forecast=fc)
     pdf_dir_resolved, pdf_src = resolve_pdf_dir(pdf_dir)
     texts = fetch_report_texts(code6, name, reports, outdir, pdf_dir=pdf_dir_resolved) if with_pdf else []
-    inc = income_leads(code6)
-    cf = cashflow_leads(code6)
-    cons = consensus(code6, outdir)
+    if asof and texts:
+        texts = [t for t in texts if not (t.get("notice") and t["notice"] > asof)]
+    cons = consensus(code6, outdir, asof=asof)
 
     # ── v5 三层素材(2026-11-07): 行业板块/发现度表盘/背景调研 ──
     import sector
@@ -961,8 +1105,11 @@ def build_pack(code, outdir, with_pdf=True, pdf_dir=None):
     leads = trend.leads_verdict(bal, inc, cf, qs.get("periods") or [])
     card = trend.scorecard(gv, kw, holders_tl, leads, ana)
 
-    pack = {"code": code6, "name": name, "asof": date.today().isoformat(),
+    sheets = three_sheets_check(singles, bal, inc, cf)
+    pack = {"code": code6, "name": name, "asof": asof or date.today().isoformat(),
+            "asof_mode": bool(asof),
             "quote": q, "reports": [{k: r[k] for k in ("label", "cn", "thick", "has_data")} for r in reports],
+            "three_sheets": sheets,
             "qs": qs, "analysis": ana, "quarterly_table": qt,
             "quality": qual, "balance_leads": bal, "income_leads": inc, "cashflow": cf, "holders": hold,
             "composition": comp, "price": m, "market_gate": gate,
@@ -977,7 +1124,7 @@ def build_pack(code, outdir, with_pdf=True, pdf_dir=None):
                       "holders_tl": holders_tl, "keywords": kw, "leads": leads,
                       "scorecard": card, "pdf_dir": [pdf_dir_resolved, pdf_src]},
             "report_texts_meta": [{k: t[k] for k in ("label", "cn", "thick")} for t in texts],
-            "degraded": DEGRADED}
+            "degraded": DEGRADED + ([("asof_policy_news", "时点模式: 政策/新闻检索为当前快照, 判定时须忽略 asof 之后的条目")] if asof else [])}
     json.dump(pack, open(os.path.join(outdir, "pack.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
     md = _render_pack_md(pack, texts)
@@ -1107,11 +1254,22 @@ def _render_pack_md(pack, texts):
     q = p.get("quote") or {}
     m = p.get("price") or {}
     g = p.get("market_gate") or {}
-    L += ["> 现价 %s · 总市值 %s亿 · PE(动) %s · 距一年高点 %.0f%% · 3年低点 %.2f倍 · 年内 %+.1f%% · 大盘β %s(%s)"
-          % (q.get("price") or "—", q.get("mcap_yi") or "—", q.get("pe") or "—",
-             ((m.get("drawdown") or 0) * 100 if m.get("drawdown") is not None else None) or 0,
-             m.get("realized_3y") or 0, m.get("ytd_pct") or 0,
-             g.get("verdict", "—"), g.get("method", "")), ""]
+    if p.get("asof_mode"):
+        L += ["> ⏳ **时点判定 · 截至 %s**(财报序列/预告/研报按披露日截断, K线与大盘β截止当日; "
+              "第五D政策与新闻为当前快照, 判定时忽略 asof 之后条目)" % p.get("asof"), ""]
+        L += ["> 时点收盘 %s(%s) · 时点总市值 %s亿 · PE-TTM(时点) %s · 距一年高点 %.0f%% · 3年低点 %.2f倍 · 大盘β %s(%s)"
+              % (m.get("asof_close") or "—", m.get("asof_date") or "—",
+                 m.get("mcap_yi_at") if m.get("mcap_yi_at") is not None else "—",
+                 m.get("pe_ttm_at") or "—",
+                 ((m.get("drawdown") or 0) * 100 if m.get("drawdown") is not None else None) or 0,
+                 m.get("realized_3y") or 0,
+                 g.get("verdict", "—"), g.get("method", "")), ""]
+    else:
+        L += ["> 现价 %s · 总市值 %s亿 · PE(动) %s · 距一年高点 %.0f%% · 3年低点 %.2f倍 · 年内 %+.1f%% · 大盘β %s(%s)"
+              % (q.get("price") or "—", q.get("mcap_yi") or "—", q.get("pe") or "—",
+                 ((m.get("drawdown") or 0) * 100 if m.get("drawdown") is not None else None) or 0,
+                 m.get("realized_3y") or 0, m.get("ytd_pct") or 0,
+                 g.get("verdict", "—"), g.get("method", "")), ""]
 
     L += ["## 一、三线单季序列(近4季, F10自算)", ""]
     qt = p.get("quarterly_table") or []
@@ -1165,6 +1323,13 @@ def _render_pack_md(pack, texts):
         ckeys = ["经营净额", "投资净额", "筹资净额", "capex", "fcf(经营-capex)"]
         crows = [[b["label"]] + [b.get(k) for k in ("经营净额", "投资净额", "筹资净额", "capex", "fcf")] for b in reversed(cf)]
         L += _tbl(["期"] + ckeys, crows) + [""]
+    sheets = p.get("three_sheets") or {}
+    if sheets:
+        L += ["## 三D、三张表交叉核验(确定性: 增收→增利→增现金 + 资产匹配)", ""]
+        L += ["- " + c for c in (sheets.get("chain") or [])]
+        if sheets.get("flags"):
+            L += ["- ⚠ " + f for f in sheets["flags"]]
+        L += ["- **核验结论: %s**" % sheets.get("verdict", "—"), ""]
 
     hold = p.get("holders") or {}
     d = hold.get("top10_diff")
@@ -1354,6 +1519,7 @@ def _render_pack_md(pack, texts):
                               "风险提示": "风险章节条目及两期增减变化",
                               "非经常与利润质量": "非经常构成与归母/扣非差异归因(剔一次性损益)",
                               "跨期对比": "两厚对读: 定调升降/新出现与消失的表述/节奏快慢"},
+              "three_sheets": {"verdict": "背书/中性/存疑(对素材三D节逐条回应, 存疑必须解释flags)"},
               "risks": ["≤3条, 每条注明看什么指标跟踪"],
               "watch_next": ["≤3个可跟踪变量"],
               "conclusion": "过/不过/部分通过(差哪几条)"
@@ -1412,6 +1578,8 @@ def load_verdict(path):
     for k in ("stage_reason", "lynch_reason", "conclusion"):
         v.setdefault(k, "")
     v.setdefault("pdf_summary", {})          # 两厚报告精要(2026-11-05 新增, 缺省不阻塞)
+    ts3 = v.get("three_sheets") or {}
+    v["three_sheets"] = {"verdict": ts3.get("verdict") or "未判定"}
     ts = v.get("trend_signals") or {}
     v["trend_signals"] = {k: ts.get(k) or "未判定" for k in ("guidance", "national_team", "narrative", "leads")}
     v.setdefault("tps_qualitative", {})
@@ -1437,12 +1605,36 @@ def render_report(pack, verdict, errs):
     p = pack
     L = []          # 文档标题由飞书命名承载, 正文不再重复 H1(2026-11-08 用户定版)
     cand = "是" if verdict.get("is_tenbagger_candidate") else "否"
+    if pack.get("asof_mode"):
+        L += ["> ⏳ 时点判定 · 截至 **%s**(只用了该日及以前披露的信息)" % pack.get("asof"), ""]
     L += ["## 一、结论", "",
           "- **是否十倍股候选: %s**(置信 %s)" % (cand, verdict.get("confidence")),
           "- **所处阶段: %s** —— %s" % (verdict.get("stage"), verdict.get("stage_reason")),
           "- **阶段预判(纯算法对照)**: %s" % (pack.get("stage_pre") or ("—",))[0],
           "- **清单结论: %s**" % verdict.get("conclusion", "—"),
           "- **林奇分类: %s** —— %s" % (verdict.get("lynch_class"), verdict.get("lynch_reason")), ""]
+
+    # ── 四框架综合判定矩阵(2026-12-15 用户定版: 多工具组合综合判断) ──
+    c7 = verdict.get("jingshui_core7") or []
+    n7 = sum(1 for x in c7 if str(x.get("verdict")) == "是")
+    n5 = sum(1 for x in (verdict.get("jingshui_5no") or []) if str(x.get("verdict")) not in ("未判定", "否", ""))
+    cs = verdict.get("canslim") or {}
+    cs_yes = sum(1 for k in CS_KEYS if str(cs.get(k)) in ("是", "过", "强", "符合"))
+    v5 = verdict.get("v5_three_layer") or {}
+    sheets = verdict.get("three_sheets") or {}
+    L += ["### 四框架综合矩阵", "",
+          "| 框架 | 结论 | 依据摘要 |", "|---|---|---|",
+          "| 静水(核心7因子) | 过 %d/7 | 5不买触犯 %d 条 |" % (n7, n5),
+          "| CAN SLIM(七要素) | 强 %d/7 | %s |" % (cs_yes, " ".join("%s=%s" % (k, cs.get(k) or "?") for k in CS_KEYS)),
+          "| 林奇六分类 | %s | %s |" % (verdict.get("lynch_class") or "—", (verdict.get("lynch_reason") or "")[:60]),
+          "| 三张表交叉 | %s | %s |" % (sheets.get("verdict") or "—",
+              "; ".join((pack.get("three_sheets") or {}).get("flags") or []) or "增收→增利→增现金链条见素材三D"[:60]),
+          "| 五问漏斗(Q1-Q5) | 时代β:%s · 发现度:%s | %s |" % (
+              (v5.get("era_beta") or {}).get("fit") or "—",
+              (v5.get("discovery") or {}).get("phase") or "—",
+              (v5.get("industry_beta") or {}).get("phase") or "—"),
+          "| **综合** | **候选:%s(%s)** | 阶段 %s |" % (cand, verdict.get("confidence"), verdict.get("stage")),
+          ""]
 
     # ── 二、三层判定(时代β→行业β→个股α→发现度) ──
     v5 = verdict.get("v5_three_layer") or {}

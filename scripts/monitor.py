@@ -56,11 +56,12 @@ def fetch_index_snapshot(cli_path=DEFAULT_ZHISHU_CLI):
     }
 
 
-def market_gate_free():
+def market_gate_free(asof=None):
     """大盘β(免费版): 上证日K close vs MA250。on/off/unknown。
     (fetch_index_snapshot+market_gate 走问财花额度; 2026-11-07 移入 monitor 供
-    watch/track/judge 共用 —— 全免费原则, 口径一致=年线β)"""
-    t = _today()
+    watch/track/judge 共用 —— 全免费原则, 口径一致=年线β)
+    asof(YYYY-MM-DD)给定时只用该日及以前的K线(时点判定的大盘β还原)。"""
+    t = _today() if not asof else __import__("datetime").date.fromisoformat(asof)
     rows = kline.fetch_qfq("sh000001", "%d-01-01" % (t.year - 2), t.isoformat())
     closes = [float(r[2]) for r in rows]
     if len(closes) < 250:

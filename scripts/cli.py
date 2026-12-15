@@ -85,7 +85,9 @@ def cmd_judge(args):
     → 过闸才深读取数产素材包; --publish 仅十倍股候选发布飞书。"""
     import judge as _j
     code6 = str(args.code).split(".")[0]
-    outdir = os.path.join(OUT_ROOT, "judge", "%s_%s" % (code6, date.today().strftime("%Y%m%d")))
+    asof = getattr(args, "asof", None)
+    stamp = (asof.replace("-", "") if asof else date.today().strftime("%Y%m%d"))
+    outdir = os.path.join(OUT_ROOT, "judge", "%s_%s%s" % (code6, stamp, "_asof" if asof else ""))
     if getattr(args, "publish", False):
         ok, url = _j.publish(args.code, folder=getattr(args, "folder", None))
         return
@@ -98,7 +100,7 @@ def cmd_judge(args):
     if getattr(args, "force_full", False):
         print("[--force-full] 跳过 Stage1 硬闸, 直接深读", file=sys.stderr)
     else:
-        passed, qs, singles, reason, latest, kind = _j.stage1_gate(code6)
+        passed, qs, singles, reason, latest, kind = _j.stage1_gate(code6, asof=asof)
         if kind == "nodata":
             print("Stage1 数据不可得, 不做否决(重试或检查网络): %s" % reason, file=sys.stderr)
             return 1
@@ -108,9 +110,10 @@ def cmd_judge(args):
             return
         print("[Stage1 过闸] %s → 深读取数中..." % reason, file=sys.stderr)
     pack, d = _j.build_pack(args.code, outdir, with_pdf=not getattr(args, "no_pdf", False),
-                            pdf_dir=getattr(args, "pdf_dir", None))
-    print("素材包完成: %s/pack.md | 报告%d份 | 降级%d项"
-          % (d, len(pack.get("report_texts_meta") or []), len(_j.DEGRADED)), file=sys.stderr)
+                            pdf_dir=getattr(args, "pdf_dir", None), asof=asof)
+    print("素材包完成: %s/pack.md | 报告%d份 | 降级%d项%s"
+          % (d, len(pack.get("report_texts_meta") or []), len(_j.DEGRADED),
+             (" | 时点判定截至 " + asof) if asof else ""), file=sys.stderr)
     print("下一步: Claude 读 pack.md(结合 jingshui/can-slim/lynch 标准) → 写 %s/verdict.json → 再跑 --publish" % d)
 
 
@@ -623,6 +626,9 @@ def build_parser():
                     help="校验 verdict.json 并组装 report.md(默认=硬闸→取数产素材包)")
     jp.add_argument("--no-pdf", action="store_true",
                     help="快速模式: 跳过财报PDF下载与章节抽取, 纯API素材包(MD&A/募投/风险全文将缺席)")
+    jp.add_argument("--as-of", dest="asof", default=None,
+                    help="时点判定截止日 YYYY-MM-DD(默认=现在): 财报序列/预告/研报按披露日截断, "
+                         "K线与大盘β截止当日, 估值按时点收盘×时点股本还原——回溯'当时能看见什么'")
     jp.add_argument("--pdf-dir", default=None,
                     help="PDF 归档目录(首次指定后持久为默认; 默认 outputs/pdf_library; 环境变量 TENSCREENER_PDF_DIR 亦可)")
     jp.add_argument("--publish", action="store_true",
